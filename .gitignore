@@ -1,0 +1,20 @@
+# Build output (host-only and CUDA build dirs)
+build/
+build-*/
+
+# Profiler captures (large binary files)
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+
+# Large data: real traces and model weights never go in git
+traces/
+*.bin
+*.safetensors
+
+# Python
+__pycache__/
+.venv/
+
+# Editor
+.vscode/
