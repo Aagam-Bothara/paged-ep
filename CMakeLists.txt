@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.25)
 project(paged_ep LANGUAGES CXX)     # CXX only, CUDA is added conditionally below
 
 # User switch: what the user WANTS. Override with -DPAGED_EP_ENABLE_CUDA=OFF.
@@ -26,13 +26,22 @@ add_library(paged_ep_host STATIC src/version.cpp)
 target_compile_features(paged_ep_host PUBLIC cxx_std_20)
 target_include_directories(paged_ep_host PUBLIC include)
 
+
 # Warnings for our own code only (PRIVATE: not forced onto anyone linking us).
 if(NOT MSVC)
   target_compile_options(paged_ep_host PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+add_library(paged_ep_nvtx INTERFACE)
+if (PAGED_EP_HAS_CUDA)
+target_compile_definitions(paged_ep_nvtx INTERFACE PAGED_EP_HAS_NVTX)
+target_link_libraries(paged_ep_nvtx INTERFACE CUDA::nvtx3)
+endif()
+
+
 
 # Tests
 enable_testing()
 add_executable(test_smoke tests/test_smoke.cpp)
-target_link_libraries(test_smoke PRIVATE paged_ep_host)
+target_link_libraries(test_smoke PRIVATE paged_ep_host paged_ep_nvtx)
 add_test(NAME smoke COMMAND test_smoke)
+
