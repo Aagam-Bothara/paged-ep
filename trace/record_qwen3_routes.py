@@ -96,7 +96,18 @@ def tiny_requests(n):
         ids = torch.randint(0, 512, (int(torch.randint(5, 20, (1,), generator=g)),), generator=g)
         yield {"domain": names[r % 3], "split": "calibration" if r % 2 == 0 else "eval"}, ids
 
-
+def check_prompts(path):
+    """Fail fast on bad names, before the expensive model load."""
+    with open(path) as f:
+        for number, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            req = json.loads(line)
+            if req["domain"] not in DOMAINS:
+                raise ValueError(f"line {number}: unknown domain {req['domain']!r}")
+            if req["split"] not in SPLITS:
+                raise ValueError(f"line {number}: unknown split {req['split']!r}")
+                
 def file_requests(path, tok, thinking):
     with open(path) as f:
         for line in f:
@@ -136,7 +147,9 @@ def main():
     if args.tiny:
         model, tok = tiny_model()
         source = tiny_requests(6)
+    
     else:
+        check_prompts(args.prompts)
         from transformers import AutoModelForCausalLM, AutoTokenizer
         tok = AutoTokenizer.from_pretrained(args.model)
         model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16,
