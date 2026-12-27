@@ -1,4 +1,5 @@
 #include "paged_ep/nvtx.hpp"
+#include "paged_ep/types.hpp"
 
 namespace paged_ep { const char* version(); }
 

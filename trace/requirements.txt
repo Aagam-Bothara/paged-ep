@@ -2,3 +2,4 @@ torch>=2.4
 transformers>=4.51
 numpy>=1.26
 accelerate>=0.33
+datasets
