@@ -32,9 +32,15 @@ Usage:
   python record_qwen3_routes.py --model Qwen/Qwen3-30B-A3B \
       --prompts prompts.jsonl --out traces/coding_calib.pept
 prompts.jsonl lines: {"domain": "coding", "split": "calibration", "prompt": "..."}
+
+Each finished request is saved in <out>.parts/. After a crash, run the same command
+again: finished requests are skipped. The folder is removed once <out> is complete.
 """
 import argparse
+import hashlib
 import json
+import os
+import shutil
 import struct
 
 import numpy as np
@@ -96,6 +102,7 @@ def tiny_requests(n):
         ids = torch.randint(0, 512, (int(torch.randint(5, 20, (1,), generator=g)),), generator=g)
         yield {"domain": names[r % 3], "split": "calibration" if r % 2 == 0 else "eval"}, ids
 
+
 def check_prompts(path):
     """Fail fast on bad names, before the expensive model load."""
     with open(path) as f:
@@ -107,7 +114,8 @@ def check_prompts(path):
                 raise ValueError(f"line {number}: unknown domain {req['domain']!r}")
             if req["split"] not in SPLITS:
                 raise ValueError(f"line {number}: unknown split {req['split']!r}")
-                
+
+
 def file_requests(path, tok, thinking):
     with open(path) as f:
         for line in f:
@@ -134,6 +142,34 @@ def write_trace(path, cfg, top_k, requests):
     return num_tokens
 
 
+def open_parts(folder, settings):
+    """Create the progress folder, or resume it if it was made with the same settings."""
+    path = os.path.join(folder, "settings.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            old = json.load(f)
+        if old != settings:
+            raise ValueError(f"{folder} was made with different settings: {old} != {settings}. "
+                             "Use another --out, or delete that folder to start over.")
+        return
+    os.makedirs(folder, exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(settings, f)
+    os.replace(path + ".tmp", path)
+
+
+def save_part(path, token_ids, ids, weights):
+    """Write under a temporary name, then rename: a part is either complete or absent."""
+    with open(path + ".tmp", "wb") as f:
+        np.savez(f, token_ids=token_ids, ids=ids, weights=weights)
+    os.replace(path + ".tmp", path)
+
+
+def load_part(path):
+    with np.load(path) as z:
+        return z["token_ids"], z["ids"], z["weights"]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default="Qwen/Qwen3-30B-A3B")
@@ -144,12 +180,22 @@ def main():
     ap.add_argument("--tiny", action="store_true", help="CPU self-test with a random tiny model")
     args = ap.parse_args()
 
+    prompts_hash = None
+    if not args.tiny:
+        check_prompts(args.prompts)
+        with open(args.prompts, "rb") as f:
+            prompts_hash = hashlib.sha256(f.read()).hexdigest()
+    import transformers
+    settings = {"model": "tiny-random" if args.tiny else args.model,
+                "transformers": transformers.__version__, "max_new_tokens": args.max_new_tokens,
+                "thinking": args.thinking, "prompts_sha256": prompts_hash}
+    parts = args.out + ".parts"
+    open_parts(parts, settings)
+
     if args.tiny:
         model, tok = tiny_model()
         source = tiny_requests(6)
-    
     else:
-        check_prompts(args.prompts)
         from transformers import AutoModelForCausalLM, AutoTokenizer
         tok = AutoTokenizer.from_pretrained(args.model)
         model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16,
@@ -165,24 +211,29 @@ def main():
 
     requests = []
     with torch.inference_mode():
-        for meta, prompt in source:
-            prompt = prompt.unsqueeze(0).to(model.device)
-            out = model.generate(prompt, max_new_tokens=args.max_new_tokens, do_sample=False,
-                                 pad_token_id=getattr(tok, "eos_token_id", None) or 0)
-            ids, w = rec.take()
-            token_ids = out[0, :-1].cpu().numpy()      # last token never went through the model
-            assert ids.shape[0] == len(token_ids), (ids.shape, len(token_ids))
-            requests.append({**meta, "token_ids": token_ids, "prompt_len": prompt.shape[1],
+        for r, (meta, prompt) in enumerate(source):
+            part = os.path.join(parts, f"{r:06d}.npz")
+            resumed = os.path.exists(part)
+            if resumed:
+                token_ids, ids, w = load_part(part)
+            else:
+                out = model.generate(prompt.unsqueeze(0).to(model.device),
+                                     max_new_tokens=args.max_new_tokens, do_sample=False,
+                                     pad_token_id=getattr(tok, "eos_token_id", None) or 0)
+                ids, w = rec.take()
+                token_ids = out[0, :-1].cpu().numpy()  # last token never went through the model
+                assert ids.shape[0] == len(token_ids), (ids.shape, len(token_ids))
+                save_part(part, token_ids, ids, w)
+            requests.append({**meta, "token_ids": token_ids, "prompt_len": len(prompt),
                              "ids": ids, "weights": w})
-            print(f"  req {len(requests) - 1}: {meta['domain']}/{meta['split']} "
-                  f"prompt={prompt.shape[1]} total={len(token_ids)}")
+            print(f"  req {r}: {meta['domain']}/{meta['split']} prompt={len(prompt)} "
+                  f"total={len(token_ids)}{' (resumed)' if resumed else ''}", flush=True)
 
-    n = write_trace(args.out, cfg, cfg.num_experts_per_tok, requests)
+    n = write_trace(args.out + ".tmp", cfg, cfg.num_experts_per_tok, requests)
     with open(args.out + ".json", "w") as f:            # sidecar: provenance for benchmarks
-        import transformers
-        json.dump({"model": "tiny-random" if args.tiny else args.model,
-                   "transformers": transformers.__version__, "max_new_tokens": args.max_new_tokens,
-                   "thinking": args.thinking, "norm_topk_prob": cfg.norm_topk_prob}, f, indent=2)
+        json.dump({**settings, "norm_topk_prob": cfg.norm_topk_prob}, f, indent=2)
+    os.replace(args.out + ".tmp", args.out)
+    shutil.rmtree(parts)                                # only after the final file is in place
     print(f"wrote {args.out}: {len(requests)} requests, {n} tokens")
 
 
